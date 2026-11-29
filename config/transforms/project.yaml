@@ -1,0 +1,84 @@
+# @package _global_
+# Same pipeline as log_spectrogram.yaml (identical behaviour at the defaults
+# below), plus knobs for the project's ablations:
+#   channel_mask   -> (c) channel ablation        (train + val + test)
+#   resample       -> (e) sampling-rate study     (train + val + test)
+#   chan_gain / noise / chan_dropout / time_stretch -> (b) augmentation study
+# Every new knob is an identity at its default value.
+to_tensor:
+  _target_: emg2qwerty.transforms.ToTensor
+  fields: [emg_left, emg_right]
+
+band_rotation:
+  _target_: emg2qwerty.transforms.ForEach  # i.i.d rotation offset for each band
+  transform:
+    _target_: emg2qwerty.transforms.RandomBandRotation
+    offsets: [-1, 0, 1]
+
+temporal_jitter:
+  _target_: emg2qwerty.transforms.TemporalAlignmentJitter
+  max_offset: 120  # Max 60ms jitter for 2kHz EMG
+
+chan_gain:
+  _target_: emg2qwerty.transforms.RandomChannelGain
+  max_gain: 1.0
+  p: 0.0
+
+noise:
+  _target_: emg2qwerty.transforms.GaussianNoise
+  min_snr_db: 10.0
+  max_snr_db: 30.0
+  p: 0.0
+
+chan_dropout:
+  _target_: emg2qwerty.transforms.RandomChannelDropout
+  drop_prob: 0.0
+  p: 1.0
+
+channel_mask:
+  _target_: emg2qwerty.transforms.ChannelMask
+  keep_channels: null
+  keep_bands: null
+
+resample:
+  _target_: emg2qwerty.transforms.Resample
+  factor: 1  # 1 -> 2 kHz, 2 -> 1 kHz, 4 -> 500 Hz, 8 -> 250 Hz, 16 -> 125 Hz
+
+logspec:
+  _target_: emg2qwerty.transforms.LogSpectrogram
+  n_fft: 64       # scale with resample.factor: 64 / factor
+  hop_length: 16  # scale with resample.factor: 16 / factor  (keeps 125 Hz frames)
+
+specaug:
+  _target_: emg2qwerty.transforms.SpecAugment
+  n_time_masks: 3
+  time_mask_param: 25  # Max 200ms per time mask for 125Hz spectrogram
+  n_freq_masks: 2
+  freq_mask_param: 4
+
+time_stretch:
+  _target_: emg2qwerty.transforms.SpecTimeStretch
+  max_rate: 0.0
+  p: 0.0
+
+transforms:
+  train:
+    - ${to_tensor}
+    - ${band_rotation}
+    - ${temporal_jitter}
+    - ${chan_gain}
+    - ${noise}
+    - ${chan_dropout}
+    - ${channel_mask}
+    - ${resample}
+    - ${logspec}
+    - ${specaug}
+    - ${time_stretch}
+
+  val:
+    - ${to_tensor}
+    - ${channel_mask}
+    - ${resample}
+    - ${logspec}
+
+  test: ${transforms.val}

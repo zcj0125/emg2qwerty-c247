@@ -1,0 +1,398 @@
+\documentclass{article}
+
+% Course requirement: NeurIPS 2024 style with the [final] option (no line numbers).
+\PassOptionsToPackage{numbers,compress}{natbib}
+\usepackage[final]{neurips_2024}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts,amsmath}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\setlist{leftmargin=*,itemsep=1pt,topsep=2pt}
+
+% TODO markers: grep for \todo before submitting.
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\cer}[1]{#1\%}
+
+\title{Context, Electrodes and Bandwidth:\\What Matters for Decoding Keystrokes from Wrist sEMG}
+
+\author{%
+  {Chenjun Zhou} \\ UCLA \\ \texttt{{chenjunz@ucla.edu}} \And
+  \todo{Member B} \\ UCLA \\ \texttt{\todo{email}} \And
+  \todo{Member C} \\ UCLA \\ \texttt{\todo{email}}
+}
+
+\begin{document}
+\maketitle
+
+% =========================================================================
+\begin{abstract}
+We study keystroke decoding from two 16-electrode sEMG wristbands on a single
+subject of emg2qwerty. Keeping the baseline spectrogram front-end fixed, we swap
+the temporal encoder and compare the TDS convolutional baseline with vanilla
+RNN, GRU, LSTM, hybrid TDS+RNN, Transformer and Conformer encoders. Gated
+recurrent encoders and the Conformer beat the baseline by a wide margin: a Conformer
+reaches \cer{15.3} test CER (3 seeds) versus \cer{25.1} for TDS, and a 3.2M
+parameter bidirectional GRU reaches \cer{16.7}; adding a character 6-gram language
+model at decoding time roughly halves every error rate (best \cer{7.2}). Using the
+GRU, we then ask how much signal a wearable actually needs. Eight electrodes per
+band are as good as sixteen; decimating to 1\,kHz (or even 500\,Hz) does not hurt
+and slightly helps; and error keeps falling with more training sessions. Finally,
+we find two failure modes that matter in practice: attention models with absolute
+positional encodings collapse when evaluated on sequences longer than their
+training windows (\cer{71} CER), and a model trained on intact electrodes outputs
+nothing at all when even one quarter of its electrodes go dead, a failure that
+electrode-dropout training turns into graceful degradation.
+\end{abstract}
+
+% =========================================================================
+\section{Introduction}
+The emg2qwerty baseline \cite{sivakumar2024emg2qwerty} maps each 8\,ms
+spectrogram frame to a character distribution with a stack of time-depth-separable
+(TDS) convolutions \cite{hannun2019tds}, trained with CTC \cite{graves2006ctc}.
+Its receptive field covers only the preceding second of signal. Typing, however, has structure on longer
+time scales (finger trajectories that start before a key press, words, rhythm),
+so our first question is \emph{how much does longer temporal context help, and of
+what kind}: recurrence (gated or not, causal or not), self-attention, or a mix of
+convolution with either. Our second question is driven by hardware: a wristband
+that needs fewer electrodes, a lower sampling rate, or less per-user calibration
+data is cheaper, smaller and uses less power. We therefore measure how test CER
+degrades as each of these budgets shrinks, and whether models survive electrodes
+failing after deployment.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item A controlled comparison of nine temporal encoders behind an identical
+        front-end (Table~\ref{tab:arch}). Bidirectional gated RNNs and a Conformer
+        reduce test CER from \cer{25.1} to \cer{15.3}--\cer{17.0}; a causal LSTM
+        still beats the baseline (\cer{22.9}); a vanilla RNN and a convolution-free
+        Transformer do not. Beam search with a character LM roughly halves CER for every model we re-decoded.
+  \item Signal-budget ablations on a GRU (Fig.~\ref{fig:studies}): half of the
+        electrodes and half of the sampling rate can be removed at no cost,
+        whereas one hand alone or a single training session is not enough.
+  \item Two robustness findings with simple fixes: (i) absolute positional
+        encodings do not length-generalise, which we fix by chunked inference matched
+        to the training window; (ii) dead electrodes produce $\approx\!-6\sigma$
+        log-power outliers that silence a normally trained model, which electrode
+        dropout prevents (Fig.~\ref{fig:aug}b).
+\end{itemize}
+
+% =========================================================================
+\section{Methods}
+
+\paragraph{Data and evaluation.}
+We use user \#89335547 with the fixed split of the course
+(\texttt{config/user/single\_user.yaml}): 16 training sessions (256\,min,
+72{,}647 keystrokes), one validation session (14\,min) and one test session
+(19\,min). Training and validation use 4\,s windows with 900\,ms of past and
+100\,ms of future padding (625 spectrogram frames); the test session is decoded as
+one unwindowed sequence. All selection decisions use validation CER; test CER is
+reported for every configuration we trained. CER $=(S+I+D)/N$ is computed from
+Levenshtein edit operations; we report substitutions/insertions/deletions with
+the usual convention (an insertion is an extra predicted character).\footnote{The
+original code names insertions and deletions from the reference's point of view;
+we swap them back.}
+All models are trained for 40 epochs with CTC loss, Adam (lr $10^{-3}$), 10 epochs
+of linear warm-up followed by cosine decay, and batch size 32; the checkpoint with
+the best validation CER is evaluated. Decoding is greedy unless stated otherwise.
+Architecture results for the four best encoders are mean $\pm$ std over three
+seeds; everything else is a single seed (1501). As a noise reference we use the
+GRU's seed standard deviation, $\sigma=0.9$ CER points.
+
+\paragraph{Shared front-end.}
+All models use the baseline front-end: a log$_{10}$ STFT power spectrogram per
+electrode (64-point FFT, hop 16 at 2\,kHz, i.e.\ 33 bins every 8\,ms), batch
+normalisation per electrode, and a per-band rotation-invariant MLP (384 units,
+mean-pooled over electrode shifts $\{-1,0,1\}$), giving a 768-dimensional feature per
+frame. Only the temporal encoder and a linear CTC output layer follow, so the
+comparison isolates temporal modelling.
+
+\paragraph{Temporal encoders.}
+\textbf{TDS} (baseline): four TDS blocks, kernel 32 frames (a causal, $\approx$1\,s receptive field).
+\textbf{RNN / GRU / LSTM}: two bidirectional layers, 256 units per direction, dropout
+0.2, LayerNorm on the output, packed sequences so padding is ignored. A
+\textbf{unidirectional LSTM} (384 units, roughly parameter-matched) is causal and
+thus streaming-compatible. \textbf{TDS+GRU / TDS+LSTM}: two TDS blocks for local
+features followed by the same two-layer bidirectional RNN. \textbf{Transformer}: four
+pre-LN layers ($d{=}256$, 4 heads, FFN 1024) with absolute sinusoidal positions.
+\textbf{Conformer} \cite{gulati2020conformer}: four blocks ($d{=}256$, 4 heads,
+macaron FFNs, depthwise convolution kernel 31) with the same positional encoding.
+Gradients are clipped to norm 1 for all new encoders.
+
+\paragraph{Chunked inference.}
+Attention over a 19-minute test session (${\approx}140$k frames) does not fit in
+memory, so length-preserving encoders decode the test session in non-overlapping
+chunks, each seen with extra context frames on both sides that are discarded
+afterwards. RNNs use 1000-frame chunks with 250 context frames; this changes the
+GRU's test CER by only 0.15 points compared with 250/250. Attention models use
+250-frame chunks with 250 context frames, so that each forward pass (750 frames)
+is close to the training length (625 frames); Sec.~\ref{sec:length} explains why
+this matters.
+
+\paragraph{Additional studies (all on the GRU, one factor at a time).}
+We chose the GRU because it is within one $\sigma$ of the best recurrent models
+and is the fastest to train (${\approx}25$\,min per run on one T4 GPU).
+\begin{itemize}
+  \item \textbf{Electrodes (c).} Keep $k\in\{16,8,4,2,1\}$ evenly spaced electrodes
+        per band, or one band only (left or right hand). Removed electrodes are
+        zeroed in training, validation and test.
+  \item \textbf{Sampling rate (e).} Raw EMG is anti-alias filtered and decimated to
+        $f_s\in\{2000,1000,500,250,125\}$\,Hz. FFT size and hop are scaled by the
+        same factor, so frames stay at 125\,Hz and frequency resolution stays at
+        31.25\,Hz: decimation simply removes the bins above $f_s/2$.
+  \item \textbf{Training data (d).} Train on the first $k\in\{1,2,4,8,16\}$ sessions.
+  \item \textbf{Augmentation (b).} The baseline recipe uses band rotation ($\pm1$
+        electrode), $\pm60$\,ms temporal jitter between bands, and SpecAugment
+        \cite{park2019specaugment} (3 time masks of up to 200\,ms, 2 frequency masks).
+        We remove each component, and separately add four new ones: per-electrode
+        log-uniform gain in $[0.5,2]$ (contact impedance), Gaussian noise at
+        10--30\,dB SNR, electrode dropout ($p{=}0.1$), and $\pm15\%$ spectrogram time
+        stretch (typing speed).
+  \item \textbf{Electrode failure (f).} Two GRUs, trained with and without
+        electrode dropout ($p{=}0.15$), are tested with $16-k$ electrodes per band
+        zeroed \emph{at test time only}.
+  \item \textbf{LM decoding (f).} Checkpoints are re-decoded with CTC beam search
+        (beam 50) and the 6-gram character LM provided with emg2qwerty (LM weight 2,
+        insertion bonus 2), without retraining.
+\end{itemize}
+
+% =========================================================================
+\section{Results}
+
+\begin{table}[t]
+  \centering
+  \caption{Architecture comparison (CER in \%). Superscript $(3)$: mean $\pm$ std over
+  three seeds; other rows and the beam-search column use seed 1501. S/I/D:
+  substitution, insertion and deletion rates. Attention models are evaluated with
+  750-frame chunks (Sec.~\ref{sec:length}).}
+  \label{tab:arch}
+  \small\input{tables/tab_arch.tex}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \begin{minipage}[c]{0.47\linewidth}
+    \includegraphics[width=\linewidth]{figures/fig_curves.pdf}
+  \end{minipage}\hfill
+  \begin{minipage}[c]{0.5\linewidth}
+    \caption{Validation CER during training (seed 1501). Every bidirectional
+    gated encoder and the Conformer fall below \cer{40} within 10 epochs; the TDS
+    baseline and the convolution-free Transformer need about 20 epochs and plateau
+    much higher, and the vanilla RNN never gets there. The unidirectional LSTM
+    converges about 8 points above its bidirectional counterpart.}
+    \label{fig:curves}
+  \end{minipage}
+\end{figure}
+
+\subsection{Architecture comparison}
+Table~\ref{tab:arch} and Fig.~\ref{fig:curves} summarise the nine encoders.
+\begin{itemize}
+  \item \textbf{Long-range context is the main gain.} The four best encoders (Conformer,
+        TDS+LSTM, GRU, LSTM) all lie between \cer{15.3} and \cer{17.0} test CER, 8--10
+        points below the TDS baseline (\cer{25.1}). Their differences are small:
+        GRU, LSTM and TDS+LSTM are within $\approx$1 point of each other given seed
+        std 0.3--0.9, and only the Conformer is clearly better. The GRU does
+        this with 3.2M parameters, 40\% fewer than TDS.
+  \item \textbf{Gating matters.} A vanilla RNN with the same layout reaches only
+        \cer{36.9}, with a noisy validation curve (Fig.~\ref{fig:curves}).
+  \item \textbf{Bidirectionality is worth about 6 points.} The causal LSTM
+        (\cer{22.9}) is 6 points worse than the bidirectional one (\cer{17.0}), yet
+        still beats the TDS baseline, which is causal as well (each output frame sees only
+        the preceding $\approx$1\,s), by 2 points.
+  \item \textbf{Attention needs a convolutional prior at this data scale.} The plain
+        Transformer (\cer{26.4}) is no better than TDS, while the Conformer, which adds
+        a depthwise convolution to each block, is the best model.
+  \item \textbf{Errors are mostly substitutions.} Substitutions dominate for every
+        model. The largest difference between the baseline and the recurrent models
+        is in deletions: \cer{7.3} for TDS versus 2--3\% for GRU, LSTM, TDS+LSTM and
+        Conformer. In other words, the baseline mostly \emph{misses} keys, and
+        context lets the models recover them.
+  \item \textbf{A language model roughly halves CER.} Beam search with the character
+        6-gram LM lowers test CER by 45--54\% for every model we re-decoded
+        (TDS $25.1\!\to\!13.1$, GRU $16.6\!\to\!7.7$, Conformer $15.8\!\to\!7.2$). This is a
+        larger improvement than any architecture change, and the two are
+        complementary: the best acoustic model is also the best after LM decoding.
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_studies.pdf}
+  \caption{GRU test (orange) and validation (blue) CER versus (a) electrodes kept per
+  band (dashed/dotted lines: one band only), (b) sampling rate (shaded: GRU test CER
+  at 2\,kHz $\pm1\sigma$ over seeds) and (c) number of 16-minute training sessions.}
+  \label{fig:studies}
+\end{figure}
+
+\subsection{How much signal does a wristband need?}
+\paragraph{Electrodes (Fig.~\ref{fig:studies}a).} Keeping every other electrode
+(8 per band) costs nothing (\cer{16.5} vs.\ \cer{16.6}). Four per band costs 5 points
+(\cer{21.9}), and below that performance collapses (\cer{43.9} with two, \cer{82.2}
+with one). A single band is far worse than either: \cer{51.5} with the right hand
+only and \cer{58.7} with the left hand only, and these errors are mostly deletions
+(37 and 50 points respectively).
+
+\paragraph{Sampling rate (Fig.~\ref{fig:studies}b).} Decimating from 2\,kHz to
+1\,kHz \emph{lowers} test CER to \cer{14.5} (2.1 points, $\approx\!2.4\sigma$), and
+500\,Hz (\cer{15.4}) is still slightly better than the original. Performance drops
+only at 250\,Hz (\cer{18.5}) and 125\,Hz (\cer{29.4}).
+
+\paragraph{Training data (Fig.~\ref{fig:studies}c).} With a single 16-minute session
+the GRU never learns to emit characters: test CER is \cer{100}, all deletions. CER
+then falls quickly: \cer{53.6} with 2 sessions, \cer{29.7} with 4, \cer{21.1} with 8
+and \cer{16.6} with 16. Doubling the data from 8 to 16 sessions still removes a
+fifth of the errors, so the curve has not saturated.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_aug_robust.pdf}
+  \caption{(a) GRU test CER when removing one augmentation of the baseline recipe
+  ($-$) or adding a new one ($+$). The grey band is the baseline recipe $\pm1\sigma$;
+  green and orange bars lie more than $1\sigma$ below or above it. (b) Test CER when
+  electrodes are zeroed only at test time, for a GRU trained without (orange) or
+  with (blue) electrode dropout.}
+  \label{fig:aug}
+\end{figure}
+
+\subsection{Augmentation and robustness}
+\paragraph{Augmentation (Fig.~\ref{fig:aug}a).} Turning all augmentation off
+(\cer{16.7}) is as good as the baseline recipe (\cer{16.6}). Removing band rotation
+(\cer{15.1}) or SpecAugment (\cer{15.6}) helps slightly, by 1.7$\sigma$ and
+1.1$\sigma$ respectively, and removing temporal jitter hurts slightly (\cer{17.3}, within $1\sigma$).
+Of the new augmentations, Gaussian noise and time stretch are neutral, electrode
+gain hurts slightly, and electrode dropout (\cer{20.4}) and all four together
+(\cer{22.9}) clearly hurt under our fixed 40-epoch budget.
+
+\paragraph{Electrode failure (Fig.~\ref{fig:aug}b).} The GRU trained on intact
+electrodes outputs \emph{no characters at all} (\cer{100} CER, all deletions) as soon
+as 4 of the 16 electrodes per band are zeroed at test time. The same GRU trained
+with electrode dropout pays 5.3 points on intact input (\cer{21.9}) but then
+degrades gracefully: \cer{22.3} with 12 electrodes, \cer{25.0} with 8 and \cer{43.0}
+with 4 per band.
+
+% =========================================================================
+\section{Discussion}
+
+\paragraph{Why context helps, and why gating and convolution matter.}
+TDS sees only the second of signal preceding each frame, while recurrent and attention encoders can
+use the whole window. The reduction in \emph{deletions} suggests that the extra
+context mostly helps the model decide that a key press happened at all, for example
+during fast bigrams where two presses overlap in the signal. Gated cells are
+needed to carry information over the 625-frame training windows; the vanilla RNN's
+noisy validation curve is consistent with unstable gradients over that span. With
+only about 4 hours of data from one subject, local inductive bias also matters: the
+Transformer must learn locality from data, while the Conformer's convolution provides
+it, which explains why one of the two attention models is the worst and the other
+the best. The causal LSTM's 6-point penalty measures the cost of real-time,
+streaming decoding; since TDS is causal too, the comparison with the causal LSTM
+(\cer{22.9} vs.\ \cer{25.1}) shows that recurrence helps even without future context. It is smaller than the gap between the baseline and the
+bidirectional models, and much of it could plausibly be recovered by a short
+look-ahead or by the LM, which we leave for future work.
+
+\paragraph{Length generalisation of attention models.}\label{sec:length}
+Our first evaluation of the Transformer used the same 1500-frame inference
+chunks as the RNNs and gave \cer{71.1} test CER, \cer{64.6} of it deletions,
+despite \cer{24.4} validation CER. The model had only seen absolute positions up to
+625 during training; at positions 625--1500 the sinusoidal encodings it receives are
+new, and it falls back to predicting blanks. Matching the chunk length to the
+training length (250+2$\times$250 frames) recovers \cer{26.4}, and the same change
+also improves the Conformer from \cer{16.2} to \cer{15.8}, whereas the GRU is
+insensitive (16.6 vs.\ 16.5). Relative positional encodings or training on longer
+windows would be the principled fixes; chunked inference is a free one.
+
+\paragraph{Spatial and spectral redundancy.}
+Sixteen electrodes per band are redundant for this subject: neighbouring electrodes
+most likely record overlapping muscle activity, and the rotation-invariant MLP
+already pools over neighbours, so dropping every other electrode loses little that
+the model uses. The single-hand results are best read as a \emph{coverage} effect rather than
+a resolution effect: each hand types its own half of the keyboard, so a model that
+sees only one band cannot know when the other hand presses a key, and its errors are
+mostly deletions. The right band is the better single band (\cer{51.5} vs.\
+\cer{58.7}), which would be consistent with the right thumb pressing the space bar,
+the most frequent key; we have not verified this subject's hand assignment.
+Similarly, the sampling-rate study shows that the bins above 250--500\,Hz carry
+little useful information for this task, consistent with most surface-EMG power
+lying below about 500\,Hz. Removing them shrinks the input (528 to 272 features per
+frame at 1\,kHz) and appears to reduce overfitting. Together these results suggest
+that a wristband with half the electrodes and a quarter of the ADC rate would lose
+nothing.
+
+\paragraph{Augmentation and the single-user setting.}
+Band rotation and SpecAugment were designed for cross-session and cross-user
+variation. Within one user, if band placement varies little between sessions, they mainly
+add noise to an already small training set, which would explain why removing them
+helps slightly. Temporal jitter, which models the timing offset between the two bands,
+remains useful. Strong new augmentations such as electrode dropout slow
+convergence. With a fixed 40-epoch budget this shows up as higher CER, so our
+results do not rule out that they help with longer training. All of these effects
+are single-seed and at most 1.7$\sigma$, so we read them as ``no augmentation is
+clearly necessary at this scale'' rather than as a ranking.
+
+\paragraph{Why a dead electrode silences the model.}
+A zeroed electrode gives $\log_{10}(0+10^{-6})=-6$ in every frequency bin. The
+learned batch-norm statistics have means of 0.35--0.74 across electrodes and a
+standard deviation of $\approx$1.1, so after normalisation the electrode reads $\approx\!-6\sigma$,
+far outside anything seen in training. The MLP and the GRU respond by emitting blanks
+everywhere. The channel ablation shows that the remaining electrodes carry enough
+information (a model \emph{trained} with 8 electrodes reaches \cer{16.5}), so this is
+purely a distribution shift. Electrode dropout during training teaches the model this
+input pattern and removes the failure. The 5-point cost on intact input suggests
+using a smaller dropout rate, or a cheaper alternative: detecting flat channels and
+replacing them with their normalised mean at inference time.
+
+\paragraph{Limitations.}
+All results come from a single subject. Apart from the four best encoders, every
+number is a single seed. All models share one training budget and one set of
+hyperparameters, so encoders that converge slowly (TDS, Transformer) may be
+under-trained. The ablations use only the GRU, and LM decoding parameters were not
+tuned.
+
+% =========================================================================
+\section*{Contribution Statement}
+
+
+\section*{AI Usage Statement}
+
+
+% =========================================================================
+\begin{thebibliography}{9}
+\bibitem{sivakumar2024emg2qwerty}
+V.~Sivakumar, J.~Seely, A.~Du, S.~R.~Bittner, A.~Berenzweig, A.~Bolarinwa,
+A.~Gramfort, and M.~I.~Mandel.
+\newblock emg2qwerty: A large dataset with baselines for touch typing using
+surface electromyography.
+\newblock \emph{arXiv:2410.20081}, 2024.
+
+\bibitem{graves2006ctc}
+A.~Graves, S.~Fern{\'a}ndez, F.~Gomez, and J.~Schmidhuber.
+\newblock Connectionist temporal classification: Labelling unsegmented sequence
+data with recurrent neural networks.
+\newblock In \emph{ICML}, 2006.
+
+\bibitem{hannun2019tds}
+A.~Hannun, A.~Lee, Q.~Xu, and R.~Collobert.
+\newblock Sequence-to-sequence speech recognition with time-depth separable
+convolutions.
+\newblock In \emph{Interspeech}, 2019.
+
+\bibitem{gulati2020conformer}
+A.~Gulati, J.~Qin, C.-C.~Chiu, N.~Parmar, Y.~Zhang, J.~Yu, W.~Han, S.~Wang,
+Z.~Zhang, Y.~Wu, and R.~Pang.
+\newblock Conformer: Convolution-augmented transformer for speech recognition.
+\newblock In \emph{Interspeech}, 2020.
+
+\bibitem{park2019specaugment}
+D.~S.~Park, W.~Chan, Y.~Zhang, C.-C.~Chiu, B.~Zoph, E.~D.~Cubuk, and Q.~V.~Le.
+\newblock SpecAugment: A simple data augmentation method for automatic speech
+recognition.
+\newblock In \emph{Interspeech}, 2019.
+\end{thebibliography}
+
+\end{document}

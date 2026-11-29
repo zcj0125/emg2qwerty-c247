@@ -243,3 +243,140 @@ class SpecAugment:
 
         # (..., C, freq, T) -> (T, ..., C, freq)
         return x.movedim(-1, 0)
+
+
+# --------------------------------------------------------------------------- #
+# Transforms added for the ECE C247A final project.
+# Raw-EMG transforms expect (T, bands=2, C=16) tensors (output of ``ToTensor``);
+# spectrogram transforms expect (T, bands, C, freq) (output of ``LogSpectrogram``).
+# Every transform is an exact identity at its default arguments and does not
+# touch the RNG when disabled, so the baseline pipeline is unchanged.
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class ChannelMask:
+    """Zeroes out electrodes / bands that are *not* kept, to emulate a device
+    with fewer electrodes (channel ablation). Applied in train, val and test.
+
+    Args:
+        keep_channels: electrode indices (0-15) to keep on every band.
+            ``None`` keeps all.
+        keep_bands: band indices to keep (0 = left, 1 = right). ``None``
+            keeps both.
+    """
+
+    keep_channels: Sequence[int] | None = None
+    keep_bands: Sequence[int] | None = None
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.keep_channels is None and self.keep_bands is None:
+            return tensor
+        bands, C = tensor.shape[-2:]
+        mask = torch.zeros(bands, C, dtype=tensor.dtype)
+        chans = list(range(C)) if self.keep_channels is None else list(self.keep_channels)
+        bnds = list(range(bands)) if self.keep_bands is None else list(self.keep_bands)
+        for b in bnds:
+            mask[b, chans] = 1.0
+        return tensor * mask
+
+
+@dataclass
+class Resample:
+    """Downsamples raw EMG by an integer ``factor`` with a windowed-sinc
+    anti-aliasing filter (sampling-rate study). factor=1 is a no-op."""
+
+    factor: int = 1
+    orig_freq: int = 2000
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.factor == 1:
+            return tensor
+        x = tensor.movedim(0, -1).float()  # (..., T)
+        y = torchaudio.functional.resample(
+            x, orig_freq=self.orig_freq, new_freq=self.orig_freq // self.factor
+        )
+        return y.movedim(-1, 0)
+
+
+@dataclass
+class RandomChannelGain:
+    """Multiplies every electrode by an i.i.d. log-uniform gain in
+    [1/max_gain, max_gain] with probability ``p`` (simulates changes in
+    electrode-skin contact impedance between sessions)."""
+
+    max_gain: float = 1.0
+    p: float = 0.0
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.p <= 0 or self.max_gain <= 1.0 or np.random.rand() >= self.p:
+            return tensor
+        log_g = np.log(self.max_gain)
+        gains = np.exp(np.random.uniform(-log_g, log_g, size=tensor.shape[1:]))
+        return tensor * torch.as_tensor(gains, dtype=tensor.dtype)
+
+
+@dataclass
+class GaussianNoise:
+    """Adds white Gaussian noise at a random SNR in [min_snr_db, max_snr_db]
+    (relative to each channel's power) with probability ``p``."""
+
+    min_snr_db: float = 10.0
+    max_snr_db: float = 30.0
+    p: float = 0.0
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.p <= 0 or np.random.rand() >= self.p:
+            return tensor
+        snr_db = np.random.uniform(self.min_snr_db, self.max_snr_db)
+        power = tensor.float().pow(2).mean(dim=0, keepdim=True)
+        noise_std = torch.sqrt(power / (10 ** (snr_db / 10)))
+        noise = torch.randn(tensor.shape, generator=_torch_gen()) * noise_std
+        return tensor + noise.to(tensor.dtype)
+
+
+@dataclass
+class RandomChannelDropout:
+    """Zeroes each electrode independently with probability ``drop_prob``
+    (applied to a sample with probability ``p``). Encourages redundancy
+    across electrodes / robustness to electrode failure."""
+
+    drop_prob: float = 0.0
+    p: float = 1.0
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.drop_prob <= 0 or np.random.rand() >= self.p:
+            return tensor
+        keep = np.random.rand(*tensor.shape[1:]) >= self.drop_prob
+        return tensor * torch.as_tensor(keep, dtype=tensor.dtype)
+
+
+@dataclass
+class SpecTimeStretch:
+    """Stretches the spectrogram along time by a random rate in
+    [1 - max_rate, 1 + max_rate] with probability ``p`` (simulates faster or
+    slower typing; frequency content is untouched)."""
+
+    max_rate: float = 0.0
+    p: float = 0.0
+
+    def __call__(self, specgram: torch.Tensor) -> torch.Tensor:
+        if self.p <= 0 or self.max_rate <= 0 or np.random.rand() >= self.p:
+            return specgram
+        rate = np.random.uniform(1 - self.max_rate, 1 + self.max_rate)
+        T = specgram.shape[0]
+        new_T = max(2, int(round(T * rate)))
+        x = specgram.movedim(0, -1)  # (..., T)
+        shape = x.shape
+        x = torch.nn.functional.interpolate(
+            x.reshape(1, -1, T), size=new_T, mode="linear", align_corners=False
+        )
+        return x.reshape(*shape[:-1], new_T).movedim(-1, 0)
+
+
+def _torch_gen() -> torch.Generator:
+    # Seed torch noise from numpy so the dataloader worker seeding
+    # (pl.seed_everything(workers=True)) keeps runs reproducible.
+    g = torch.Generator()
+    g.manual_seed(int(np.random.randint(0, 2**31 - 1)))
+    return g

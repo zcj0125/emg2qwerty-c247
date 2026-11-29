@@ -53,3 +53,19 @@ bids_data
 
 # LM
 wikitext-103-raw*
+
+# project
+.venv/
+data/
+data_fake/
+logs/
+outputs/
+*.log
+*.zip
+
+# LaTeX build files
+report/*.aux
+report/*.fdb_latexmk
+report/*.fls
+report/*.out
+report/*.synctex.gz

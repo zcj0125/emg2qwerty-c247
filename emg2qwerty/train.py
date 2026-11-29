@@ -4,6 +4,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 import logging
 import os
 import pprint
@@ -13,6 +14,7 @@ from typing import Any
 
 import hydra
 import pytorch_lightning as pl
+from hydra.core.hydra_config import HydraConfig
 from hydra.utils import get_original_cwd, instantiate
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
@@ -70,6 +72,11 @@ def main(config: DictConfig):
             lr_scheduler=config.lr_scheduler,
             decoder=config.decoder,
         )
+        # load_from_checkpoint restores the hparams saved at training time;
+        # inference-only knobs must follow the *current* config instead.
+        for key in ("inference_chunk", "inference_context"):
+            if key in config.module and hasattr(module, key):
+                setattr(module, key, config.module[key])
 
     # Instantiate LightningDataModule
     log.info(f"Instantiating LightningDataModule {config.datamodule}")
@@ -91,9 +98,20 @@ def main(config: DictConfig):
     callbacks = [instantiate(cfg) for cfg in callback_configs]
 
     # Initialize trainer
+    # Always keep a CSV log (used for training-curve plots); add TensorBoard
+    # when it is installed (e.g. on Colab).
+    out_dir = HydraConfig.get().runtime.output_dir
+    loggers: list[Any] = [pl.loggers.CSVLogger(out_dir, name="lightning_logs")]
+    try:
+        import tensorboard  # noqa: F401
+
+        loggers.append(pl.loggers.TensorBoardLogger(out_dir, name="tb_logs"))
+    except ImportError:
+        pass
     trainer = pl.Trainer(
         **config.trainer,
         callbacks=callbacks,
+        logger=loggers,
     )
 
     if config.train:
@@ -122,6 +140,30 @@ def main(config: DictConfig):
         "best_checkpoint": trainer.checkpoint_callback.best_model_path,
     }
     pprint.pprint(results, sort_dicts=False)
+
+    # Machine-readable summary consumed by scripts/collect_results.py
+    summary = {
+        "exp_name": config.get("exp_name"),
+        "tag": config.get("tag"),
+        "overrides": list(HydraConfig.get().overrides.task),
+        "model": config.module._target_,
+        "encoder": (
+            OmegaConf.to_container(config.module.encoder, resolve=True)
+            if "encoder" in config.module
+            else None
+        ),
+        "num_params": sum(p.numel() for p in module.parameters()),
+        "epochs": config.trainer.max_epochs,
+        "trained": bool(config.train),
+        "checkpoint": config.checkpoint,
+        "decoder": config.decoder._target_,
+        "val": val_metrics[0] if val_metrics else {},
+        "test": test_metrics[0] if test_metrics else {},
+        "best_checkpoint": results["best_checkpoint"],
+    }
+    out = Path(HydraConfig.get().runtime.output_dir) / "results.json"
+    out.write_text(json.dumps(summary, indent=2, default=str))
+    log.info(f"Wrote {out}")
 
 
 if __name__ == "__main__":

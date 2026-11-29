@@ -1,6 +1,6 @@
 defaults:
   - user: single_user
-  - transforms: log_spectrogram
+  - transforms: project
   - model: tds_conv_ctc
   - optimizer: adam
   - lr_scheduler: linear_warmup_cosine_annealing
@@ -9,6 +9,8 @@ defaults:
   - _self_
 
 seed: 1501
+exp_name: default  # results are grouped by this name (logs/<exp_name>/...)
+tag: run           # short label for this run, used in tables/plots
 batch_size: 32
 num_workers: 4  # Number of workers for dataloading
 train: True  # Whether to train or only run validation and test
@@ -37,7 +39,7 @@ dataset:
 
 hydra:
   run:
-    dir: logs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    dir: logs/${exp_name}/${now:%Y-%m-%d_%H-%M-%S}_${oc.select:tag,run}
   sweep:
     dir: ${hydra.run.dir}
     subdir: job${hydra.job.num}_${hydra.job.override_dirname}
@@ -47,6 +49,8 @@ hydra:
     config:
       override_dirname:
         exclude_keys:
+          - exp_name
+          - tag
           - checkpoint
           - cluster
           - trainer.accelerator

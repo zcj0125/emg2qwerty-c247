@@ -14,19 +14,30 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import DictConfig
 from torch import nn
-from torch.utils.data import ConcatDataset, DataLoader
+from torch.utils.data import ConcatDataset, DataLoader, Subset
 from torchmetrics import MetricCollection
 
 from emg2qwerty import utils
 from emg2qwerty.charset import charset
 from emg2qwerty.data import LabelData, WindowedEMGDataset
 from emg2qwerty.metrics import CharacterErrorRates
+from emg2qwerty import encoders  # noqa: F401  (hydra targets)
 from emg2qwerty.modules import (
     MultiBandRotationInvariantMLP,
     SpectrogramNorm,
     TDSConvEncoder,
 )
 from emg2qwerty.transforms import Transform
+
+
+def _loader_kwargs(num_workers: int) -> dict[str, Any]:
+    # persistent_workers=True is invalid with num_workers=0 (e.g. CPU smoke tests)
+    return dict(
+        num_workers=num_workers,
+        collate_fn=WindowedEMGDataset.collate,
+        pin_memory=torch.cuda.is_available(),
+        persistent_workers=num_workers > 0,
+    )
 
 
 class WindowedEMGDataModule(pl.LightningDataModule):
@@ -42,8 +53,17 @@ class WindowedEMGDataModule(pl.LightningDataModule):
         train_transform: Transform[np.ndarray, torch.Tensor],
         val_transform: Transform[np.ndarray, torch.Tensor],
         test_transform: Transform[np.ndarray, torch.Tensor],
+        max_train_sessions: int | None = None,
+        train_fraction: float = 1.0,
     ) -> None:
         super().__init__()
+
+        # Training-data-efficiency knobs (project direction (d)):
+        #   max_train_sessions -- keep only the first k training sessions
+        #   train_fraction     -- keep only the first fraction of windows of
+        #                         every kept session (contiguous prefix)
+        self.max_train_sessions = max_train_sessions
+        self.train_fraction = train_fraction
 
         self.window_length = window_length
         self.padding = padding
@@ -60,18 +80,23 @@ class WindowedEMGDataModule(pl.LightningDataModule):
         self.test_transform = test_transform
 
     def setup(self, stage: str | None = None) -> None:
-        self.train_dataset = ConcatDataset(
-            [
-                WindowedEMGDataset(
-                    hdf5_path,
-                    transform=self.train_transform,
-                    window_length=self.window_length,
-                    padding=self.padding,
-                    jitter=True,
-                )
-                for hdf5_path in self.train_sessions
-            ]
-        )
+        train_sessions = list(self.train_sessions)
+        if self.max_train_sessions is not None:
+            train_sessions = train_sessions[: self.max_train_sessions]
+        train_datasets = []
+        for hdf5_path in train_sessions:
+            ds = WindowedEMGDataset(
+                hdf5_path,
+                transform=self.train_transform,
+                window_length=self.window_length,
+                padding=self.padding,
+                jitter=True,
+            )
+            if self.train_fraction < 1.0:
+                n = max(1, int(round(len(ds) * self.train_fraction)))
+                ds = Subset(ds, range(n))
+            train_datasets.append(ds)
+        self.train_dataset = ConcatDataset(train_datasets)
         self.val_dataset = ConcatDataset(
             [
                 WindowedEMGDataset(
@@ -104,10 +129,7 @@ class WindowedEMGDataModule(pl.LightningDataModule):
             self.train_dataset,
             batch_size=self.batch_size,
             shuffle=True,
-            num_workers=self.num_workers,
-            collate_fn=WindowedEMGDataset.collate,
-            pin_memory=True,
-            persistent_workers=True,
+            **_loader_kwargs(self.num_workers),
         )
 
     def val_dataloader(self) -> DataLoader:
@@ -115,10 +137,7 @@ class WindowedEMGDataModule(pl.LightningDataModule):
             self.val_dataset,
             batch_size=self.batch_size,
             shuffle=False,
-            num_workers=self.num_workers,
-            collate_fn=WindowedEMGDataset.collate,
-            pin_memory=True,
-            persistent_workers=True,
+            **_loader_kwargs(self.num_workers),
         )
 
     def test_dataloader(self) -> DataLoader:
@@ -130,57 +149,17 @@ class WindowedEMGDataModule(pl.LightningDataModule):
             self.test_dataset,
             batch_size=1,
             shuffle=False,
-            num_workers=self.num_workers,
-            collate_fn=WindowedEMGDataset.collate,
-            pin_memory=True,
-            persistent_workers=True,
+            **_loader_kwargs(self.num_workers),
         )
 
 
-class TDSConvCTCModule(pl.LightningModule):
-    NUM_BANDS: ClassVar[int] = 2
-    ELECTRODE_CHANNELS: ClassVar[int] = 16
+class CTCModuleBase(pl.LightningModule):
+    """Shared CTC training / evaluation logic. Subclasses build ``self`` 's
+    network in ``__init__`` and implement ``forward(inputs, input_lengths)``."""
 
-    def __init__(
-        self,
-        in_features: int,
-        mlp_features: Sequence[int],
-        block_channels: Sequence[int],
-        kernel_width: int,
-        optimizer: DictConfig,
-        lr_scheduler: DictConfig,
-        decoder: DictConfig,
-    ) -> None:
-        super().__init__()
-        self.save_hyperparameters()
-
-        num_features = self.NUM_BANDS * mlp_features[-1]
-
-        # Model
-        # inputs: (T, N, bands=2, electrode_channels=16, freq)
-        self.model = nn.Sequential(
-            # (T, N, bands=2, C=16, freq)
-            SpectrogramNorm(channels=self.NUM_BANDS * self.ELECTRODE_CHANNELS),
-            # (T, N, bands=2, mlp_features[-1])
-            MultiBandRotationInvariantMLP(
-                in_features=in_features,
-                mlp_features=mlp_features,
-                num_bands=self.NUM_BANDS,
-            ),
-            # (T, N, num_features)
-            nn.Flatten(start_dim=2),
-            TDSConvEncoder(
-                num_features=num_features,
-                block_channels=block_channels,
-                kernel_width=kernel_width,
-            ),
-            # (T, N, num_classes)
-            nn.Linear(num_features, charset().num_classes),
-            nn.LogSoftmax(dim=-1),
-        )
-
+    def _init_ctc(self, decoder: DictConfig) -> None:
         # Criterion
-        self.ctc_loss = nn.CTCLoss(blank=charset().null_class)
+        self.ctc_loss = nn.CTCLoss(blank=charset().null_class, zero_infinity=True)
 
         # Decoder
         self.decoder = instantiate(decoder)
@@ -194,8 +173,9 @@ class TDSConvCTCModule(pl.LightningModule):
             }
         )
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return self.model(inputs)
+    @property
+    def num_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
 
     def _step(
         self, phase: str, batch: dict[str, torch.Tensor], *args, **kwargs
@@ -206,7 +186,7 @@ class TDSConvCTCModule(pl.LightningModule):
         target_lengths = batch["target_lengths"]
         N = len(input_lengths)  # batch_size
 
-        emissions = self.forward(inputs)
+        emissions = self.forward(inputs, input_lengths)
 
         # Shrink input lengths by an amount equivalent to the conv encoder's
         # temporal receptive field to compute output activation lengths for CTCLoss.
@@ -269,3 +249,129 @@ class TDSConvCTCModule(pl.LightningModule):
             optimizer_config=self.hparams.optimizer,
             lr_scheduler_config=self.hparams.lr_scheduler,
         )
+
+
+class TDSConvCTCModule(CTCModuleBase):
+    NUM_BANDS: ClassVar[int] = 2
+    ELECTRODE_CHANNELS: ClassVar[int] = 16
+
+    def __init__(
+        self,
+        in_features: int,
+        mlp_features: Sequence[int],
+        block_channels: Sequence[int],
+        kernel_width: int,
+        optimizer: DictConfig,
+        lr_scheduler: DictConfig,
+        decoder: DictConfig,
+    ) -> None:
+        super().__init__()
+        self.save_hyperparameters()
+
+        num_features = self.NUM_BANDS * mlp_features[-1]
+
+        # Model
+        # inputs: (T, N, bands=2, electrode_channels=16, freq)
+        self.model = nn.Sequential(
+            # (T, N, bands=2, C=16, freq)
+            SpectrogramNorm(channels=self.NUM_BANDS * self.ELECTRODE_CHANNELS),
+            # (T, N, bands=2, mlp_features[-1])
+            MultiBandRotationInvariantMLP(
+                in_features=in_features,
+                mlp_features=mlp_features,
+                num_bands=self.NUM_BANDS,
+            ),
+            # (T, N, num_features)
+            nn.Flatten(start_dim=2),
+            TDSConvEncoder(
+                num_features=num_features,
+                block_channels=block_channels,
+                kernel_width=kernel_width,
+            ),
+            # (T, N, num_classes)
+            nn.Linear(num_features, charset().num_classes),
+            nn.LogSoftmax(dim=-1),
+        )
+
+        self._init_ctc(decoder)
+
+    def forward(
+        self, inputs: torch.Tensor, input_lengths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return self.model(inputs)
+
+
+class EMGCTCModule(CTCModuleBase):
+    """Generic EMG -> CTC model used for the architecture comparison.
+
+    Pipeline: log-spectrogram (from transforms) -> SpectrogramNorm ->
+    per-band rotation-invariant MLP -> ``encoder`` (any module from
+    ``emg2qwerty.encoders``) -> Linear -> LogSoftmax.
+
+    ``inference_chunk`` / ``inference_context`` (in spectrogram frames, 125 Hz):
+    at val/test time, length-preserving encoders (RNN, Transformer, Conformer)
+    are run over long inputs in overlapping chunks so that test-time sequence
+    lengths match the ~5 s windows seen in training (full self-attention over
+    a whole multi-minute session would also not fit in GPU memory).
+    """
+
+    NUM_BANDS: ClassVar[int] = 2
+    ELECTRODE_CHANNELS: ClassVar[int] = 16
+
+    def __init__(
+        self,
+        in_features: int,
+        mlp_features: Sequence[int],
+        encoder: DictConfig,
+        optimizer: DictConfig,
+        lr_scheduler: DictConfig,
+        decoder: DictConfig,
+        inference_chunk: int | None = 1000,
+        inference_context: int = 250,
+    ) -> None:
+        super().__init__()
+        self.save_hyperparameters()
+
+        num_features = self.NUM_BANDS * mlp_features[-1]
+        self.frontend = nn.Sequential(
+            SpectrogramNorm(channels=self.NUM_BANDS * self.ELECTRODE_CHANNELS),
+            MultiBandRotationInvariantMLP(
+                in_features=in_features,
+                mlp_features=mlp_features,
+                num_bands=self.NUM_BANDS,
+            ),
+            nn.Flatten(start_dim=2),
+        )
+        self.encoder = instantiate(encoder, num_features=num_features)
+        self.head = nn.Sequential(
+            nn.Linear(self.encoder.out_features, charset().num_classes),
+            nn.LogSoftmax(dim=-1),
+        )
+        self.inference_chunk = inference_chunk
+        self.inference_context = inference_context
+        self._init_ctc(decoder)
+
+    def _chunked_encode(self, x: torch.Tensor) -> torch.Tensor:
+        T = x.shape[0]
+        chunk, ctx = self.inference_chunk, self.inference_context
+        outs = []
+        for start in range(0, T, chunk):
+            end = min(T, start + chunk)
+            s0, e0 = max(0, start - ctx), min(T, end + ctx)
+            y = self.encoder(x[s0:e0])
+            outs.append(y[start - s0 : end - s0])
+        return torch.cat(outs, dim=0)
+
+    def forward(
+        self, inputs: torch.Tensor, input_lengths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        x = self.frontend(inputs)  # (T, N, num_features)
+        use_chunks = (
+            not self.training
+            and self.inference_chunk is not None
+            and getattr(self.encoder, "length_preserving", False)
+            and x.shape[0] > self.inference_chunk + 2 * self.inference_context
+            and x.shape[1] == 1  # whole-session test batches (batch_size=1)
+        )
+        x = self._chunked_encode(x) if use_chunks else self.encoder(x, input_lengths)
+        return self.head(x)

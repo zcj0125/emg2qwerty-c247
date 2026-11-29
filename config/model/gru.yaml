@@ -1,0 +1,24 @@
+# @package _global_
+module:
+  _target_: emg2qwerty.lightning.EMGCTCModule
+  in_features: 528  # (n_fft // 2 + 1) * 16
+  mlp_features: [384]
+  inference_chunk: 1000   # frames (8 s) per chunk at val/test time
+  inference_context: 250  # extra frames of context on each side
+  encoder:
+    _target_: emg2qwerty.encoders.RNNEncoder
+    rnn_type: gru
+    hidden_size: 256
+    num_layers: 2
+    bidirectional: true
+    dropout: 0.2
+
+datamodule:
+  _target_: emg2qwerty.lightning.WindowedEMGDataModule
+  window_length: 8000  # 4 sec windows for 2kHz EMG
+  padding: [1800, 200]  # 900ms past context, 100ms future context
+  max_train_sessions: null  # data-efficiency study: use only the first k train sessions
+  train_fraction: 1.0       # data-efficiency study: fraction of windows per session
+
+trainer:
+  gradient_clip_val: 1.0
