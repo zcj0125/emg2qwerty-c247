@@ -1,0 +1,3 @@
+{"time": "2026-12-04 21:19:40", "split": "val", "decoder": "greedy", "label": "ORIGINAL baseline (reproduce 13.934)", "CER": 16.4573, "IER": 2.7718, "DER": 2.2304, "SER": 11.4552, "ins_conventional": 2.2304, "del_conventional": 2.7718, "secs": 0.2}
+{"time": "2026-12-04 21:22:02", "split": "val", "decoder": "greedy", "label": "ORIGINAL baseline val", "CER": 13.9344, "IER": 2.7913, "DER": 1.9495, "SER": 9.1936, "ins_conventional": 1.9495, "del_conventional": 2.7913, "secs": 0.1}
+{"time": "2026-12-04 21:22:09", "split": "test", "decoder": "greedy", "label": "ORIGINAL baseline test", "CER": 15.8202, "IER": 2.2693, "DER": 2.2045, "SER": 11.3464, "ins_conventional": 2.2045, "del_conventional": 2.2693, "secs": 0.1}
