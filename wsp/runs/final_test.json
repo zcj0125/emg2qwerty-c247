@@ -1,0 +1,98 @@
+{
+  "original/val/greedy": {
+    "split": "val",
+    "decoder": "greedy",
+    "label": "FINAL original",
+    "CER": 13.9344,
+    "IER": 2.7913,
+    "DER": 1.9495,
+    "SER": 9.1936,
+    "ins_conventional": 1.9495,
+    "del_conventional": 2.7913,
+    "secs": 0.1
+  },
+  "original/val/beam": {
+    "split": "val",
+    "decoder": "beam",
+    "label": "FINAL original",
+    "CER": 9.0385,
+    "IER": 2.016,
+    "DER": 2.459,
+    "SER": 4.5636,
+    "ins_conventional": 2.459,
+    "del_conventional": 2.016,
+    "secs": 289.2
+  },
+  "original/test/greedy": {
+    "split": "test",
+    "decoder": "greedy",
+    "label": "FINAL original",
+    "CER": 15.8202,
+    "IER": 2.2693,
+    "DER": 2.2045,
+    "SER": 11.3464,
+    "ins_conventional": 2.2045,
+    "del_conventional": 2.2693,
+    "secs": 0.1
+  },
+  "original/test/beam": {
+    "split": "test",
+    "decoder": "beam",
+    "label": "FINAL original",
+    "CER": 7.2185,
+    "IER": 2.2045,
+    "DER": 0.8213,
+    "SER": 4.1928,
+    "ins_conventional": 0.8213,
+    "del_conventional": 2.2045,
+    "secs": 340.7
+  },
+  "wsp_edited/val/greedy": {
+    "split": "val",
+    "decoder": "greedy",
+    "label": "FINAL wsp_edited",
+    "CER": 14.8427,
+    "IER": 3.9654,
+    "DER": 1.5064,
+    "SER": 9.3708,
+    "ins_conventional": 1.5064,
+    "del_conventional": 3.9654,
+    "secs": 0.1
+  },
+  "wsp_edited/val/beam": {
+    "split": "val",
+    "decoder": "beam",
+    "label": "FINAL wsp_edited",
+    "CER": 8.9721,
+    "IER": 2.2153,
+    "DER": 2.1267,
+    "SER": 4.63,
+    "ins_conventional": 2.1267,
+    "del_conventional": 2.2153,
+    "secs": 335.2
+  },
+  "wsp_edited/test/greedy": {
+    "split": "test",
+    "decoder": "greedy",
+    "label": "FINAL wsp_edited",
+    "CER": 16.7927,
+    "IER": 3.1554,
+    "DER": 1.729,
+    "SER": 11.9084,
+    "ins_conventional": 1.729,
+    "del_conventional": 3.1554,
+    "secs": 0.1
+  },
+  "wsp_edited/test/beam": {
+    "split": "test",
+    "decoder": "beam",
+    "label": "FINAL wsp_edited",
+    "CER": 7.4995,
+    "IER": 2.2693,
+    "DER": 0.8861,
+    "SER": 4.3441,
+    "ins_conventional": 0.8861,
+    "del_conventional": 2.2693,
+    "secs": 329.6
+  }
+}

@@ -69,3 +69,7 @@ report/*.fdb_latexmk
 report/*.fls
 report/*.out
 report/*.synctex.gz
+
+# WSP checkpoint copies (original backup + edited versions)
+checkpoints/
+data_by_session/
